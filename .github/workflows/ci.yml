@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Offline tests and ShellCheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # Nothing is installed or downloaded: the tests stub curl and fetch.
+      - run: python3 test-setup-ad-tools.py -v
+      - run: shellcheck setup-ad-tools.sh
