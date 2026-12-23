@@ -4,6 +4,7 @@ set -euo pipefail
 
 ASSUME_YES=0
 SKIP_SYSTEM=0
+REQUIRE_CHECKSUMS="${REQUIRE_CHECKSUMS:-0}"
 PHASE=all
 AD_DIR="${AD_DIR:-${HOME}/Desktop/AD}"
 LOCAL_BIN="${HOME}/.local/bin"
@@ -14,9 +15,10 @@ SKIPPED=0
 
 usage() {
     printf '%s\n' \
-        "Usage: $0 [-y|--yes] [--skip-system] [--phase=NAME]" \
+        "Usage: $0 [-y|--yes] [--skip-system] [--require-checksums] [--phase=NAME]" \
         "Phases: all, system, python, ruby, standalone, repos, windows, powershell, verify" \
         "AD_DIR overrides the destination; AD_PYTHON selects the Python interpreter." \
+        "--require-checksums skips any binary or archive without a published SHA-256." \
         "Existing installations are retained. This script never deletes the AD directory." \
         "Arch system installation includes a full system upgrade."
 }
@@ -27,6 +29,7 @@ parse_args() {
         case "$arg" in
             -y|--yes) ASSUME_YES=1 ;;
             --skip-system) SKIP_SYSTEM=1 ;;
+            --require-checksums) REQUIRE_CHECKSUMS=1 ;;
             --phase=*) PHASE="${arg#*=}" ;;
             -h|--help) usage; exit 0 ;;
             *) printf 'Unknown argument: %s\n' "$arg" >&2; exit 2 ;;
@@ -120,6 +123,16 @@ fetch() {
         >> "$MANIFEST"
 }
 
+# With --require-checksums, an artifact without a published SHA-256 is not
+# downloaded at all. Without it, the local hash is recorded in the manifest.
+require_digest() {
+    local name="$1" digest="$2"
+    if [[ "$REQUIRE_CHECKSUMS" == 1 && ! "$digest" =~ ^(sha256:)?[0-9a-f]{64}$ ]]; then
+        warn "Skipping $name: no published SHA-256 (--require-checksums)."
+        return 1
+    fi
+}
+
 release_asset() {
     local repo="$1" tag="$2" pattern="$3" fallback="${4:-}"
     local json asset url digest filename
@@ -148,6 +161,7 @@ release_asset() {
     if [[ -z "$digest" ]]; then
         warn "No upstream SHA-256 for $filename; recording the downloaded hash only."
     fi
+    require_digest "$filename" "$digest" || return 1
     fetch "$url" "$ASSET" "$digest"
 }
 
@@ -178,6 +192,7 @@ release_without_api() {
     esac
     ASSET="${WORK_DIR}/${repo//\//_}-${filename}"
     [[ -n "$digest" ]] || warn "No upstream checksum available; hash is a record, not verification."
+    require_digest "$filename" "$digest" || return 1
     fetch "${url}/${filename}" "$ASSET" "$digest"
 }
 
@@ -410,6 +425,7 @@ raw_github() {
 download_zip() {
     local name="$1" url="$2" required="$3" dest="${BIN_DIR}/$1"
     local stage="${WORK_DIR}/${name}"
+    require_digest "$name" "" || return 1
     fetch "$url" "${stage}.zip"
     extract_archive "${stage}.zip" "$stage"
     [[ -s "$stage/$required" ]]
@@ -421,6 +437,7 @@ download_zip() {
 download_adfind() {
     local stage="${WORK_DIR}/AdFind" dest="${BIN_DIR}/AdFind"
     # The official form accepts an empty email; the ZIP supplies its own password.
+    require_digest AdFind "" || return 1
     fetch 'https://www.joeware.net/downloads/dl2.php' "${stage}.zip" "" \
         --data-urlencode 'download=AdFind.zip'
     extract_archive "${stage}.zip" "$stage" password.txt
