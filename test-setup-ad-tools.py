@@ -114,6 +114,78 @@ release_asset owner/other v2 '^other\.exe$' other.exe
                 "https://github.com/owner/other/releases/download/v2/other.exe",
             ])
 
+    def run_strict(self, body, directory):
+        script = r'''
+source "$INSTALLER"
+LOG_DIR="$TEST_DIR"
+WORK_DIR="$TEST_DIR"
+REQUIRE_CHECKSUMS=1
+fetch() {
+    printf '%s %s\n' "$1" "${3:-none}" >> "$TEST_DIR/requests"
+    if [[ "$1" == https://api.github.com/* ]]; then
+        printf '%s' "$API_JSON" > "$2"
+    else
+        printf MZ > "$2"
+    fi
+}
+''' + body
+        return subprocess.run(
+            ["bash", "-c", script],
+            env={
+                **os.environ,
+                "INSTALLER": str(ROOT / "setup-ad-tools.sh"),
+                "TEST_DIR": directory,
+                "API_JSON": self.api_json,
+            },
+            capture_output=True,
+            text=True,
+        )
+
+    def test_require_checksums_skips_release_without_digest(self):
+        self.api_json = (
+            '{"assets":[{"name":"tool.exe",'
+            '"browser_download_url":"https://github.com/o/p/releases/download/v1/tool.exe"}]}'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_strict("release_asset o/p v1 '^tool\\.exe$' tool.exe", directory)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no published SHA-256", result.stderr)
+            requests = (Path(directory) / "requests").read_text().splitlines()
+            # Only the release metadata was fetched; the binary never was.
+            self.assertEqual(requests, ["https://api.github.com/repos/o/p/releases/tags/v1 none"])
+
+    def test_require_checksums_downloads_and_verifies_with_digest(self):
+        digest = "sha256:" + "a" * 64
+        self.api_json = (
+            '{"assets":[{"name":"tool.exe","digest":"' + digest + '",'
+            '"browser_download_url":"https://github.com/o/p/releases/download/v1/tool.exe"}]}'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_strict("release_asset o/p v1 '^tool\\.exe$' tool.exe", directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            requests = (Path(directory) / "requests").read_text().splitlines()
+            self.assertEqual(requests[-1], f"https://github.com/o/p/releases/download/v1/tool.exe {digest}")
+
+    def test_require_checksums_skips_unhashed_zip_downloads(self):
+        self.api_json = ""
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_strict(
+                'BIN_DIR="$TEST_DIR/bin"; download_zip PSTools https://example.invalid/PSTools.zip PsExec64.exe',
+                directory,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((Path(directory) / "requests").exists())
+
+    def test_require_checksums_flag_is_parsed(self):
+        result = subprocess.run(
+            ["bash", "-c", 'source "$INSTALLER"; parse_args --require-checksums; echo "$REQUIRE_CHECKSUMS"'],
+            env={**os.environ, "INSTALLER": str(ROOT / "setup-ad-tools.sh")},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "1")
+
     def test_download_accepts_form_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             script = r'''

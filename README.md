@@ -78,6 +78,13 @@ Rerun without changing system packages:
 ./setup-ad-tools.sh --yes --skip-system
 ```
 
+Refuse every binary or archive that has no published SHA-256 (tools without one are
+skipped and reported as failed; source repositories cloned with Git are unaffected):
+
+```bash
+./setup-ad-tools.sh --yes --require-checksums
+```
+
 Select one phase, for example to retry PowerShell downloads:
 
 ```bash
@@ -151,7 +158,10 @@ Before sharing your own logs, review them for private paths, credentials, or oth
 ## Download Safety
 
 Downloads use HTTPS. Published release hashes are checked when available; otherwise a
-local hash is recorded without claiming upstream authenticity. GitHub API failures fall
+local hash is recorded without claiming upstream authenticity. With `--require-checksums`
+(or `REQUIRE_CHECKSUMS=1`), such downloads are skipped instead. Today that skips the
+Sysinternals PSTools and AdFind archives and any GitHub release asset whose API entry has no
+`digest`. GitHub API failures fall
 back to explicit release filenames, and raw GitHub downloads resolve a branch to a commit.
 Third-party compiled collections are not independently audited or authenticated by this project.
 
@@ -168,8 +178,9 @@ python3 test-setup-ad-tools.py
 shellcheck setup-ad-tools.sh
 ```
 
-The suite contains 15 regression tests covering shell syntax, help behavior, task failures,
-download preservation, API fallback, archive handling, script validation, and launchers.
+The suite contains 19 regression tests covering shell syntax, help behavior, task failures,
+download preservation, API fallback, checksum enforcement, archive handling, script
+validation, and launchers. CI runs it with ShellCheck on every push.
 It needs Python 3, Bash, and standard Linux command-line utilities.
 The encrypted ZIP test uses `zip` and is skipped when it is unavailable.
 ShellCheck is a separate dependency.
