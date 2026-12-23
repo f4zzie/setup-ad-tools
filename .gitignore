@@ -16,3 +16,6 @@ __pycache__/
 *.dll
 *.zip
 *.tar.gz
+
+# Python packaging artefacts
+*.whl
