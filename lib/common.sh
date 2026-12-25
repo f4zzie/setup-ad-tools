@@ -1,27 +1,93 @@
-#!/usr/bin/env bash
-# AD tools installer. No target testing or services are started.
-set -euo pipefail
+# shellcheck shell=bash
+# Shared engine for the setup-ad-tools installers.
+#
+# This file is SOURCED by the four-per-platform entry scripts
+# (install-arch.sh, install-debian.sh, install-macos.sh); it is never run on
+# its own and installs nothing by itself. Each entry script sets a few
+# variables, defines three hook functions, sources this file, then calls
+# ad_main:
+#
+#     AD_PLATFORM      arch | debian | macos      (label, used in messages)
+#     AD_GOOS          linux | darwin             (Go/release asset OS token)
+#     AD_SYSTEM_NOTE   one line shown in the banner about the system phase
+#     assert_platform()  validate the OS, set PRETTY_NAME, or `die`
+#     install_system()   install system packages with the native manager
+#     ad_usage()         print the entry script's help text
+#
+# No target testing or services are started. Authorised testing only.
 
+# --- configuration and run-time state ---------------------------------------
 ASSUME_YES=0
 SKIP_SYSTEM=0
+DRY_RUN=0
 REQUIRE_CHECKSUMS="${REQUIRE_CHECKSUMS:-0}"
 PHASE=all
 AD_DIR="${AD_DIR:-${HOME}/Desktop/AD}"
 LOCAL_BIN="${HOME}/.local/bin"
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+: "${AD_GOOS:=linux}"
+: "${PYTHON:=python3}"
 FAILED=0
 SUCCEEDED=0
 SKIPPED=0
+PLANNED=0
 
-usage() {
-    printf '%s\n' \
-        "Usage: $0 [-y|--yes] [--skip-system] [--require-checksums] [--phase=NAME]" \
-        "Phases: all, system, python, ruby, standalone, repos, windows, powershell, verify" \
-        "AD_DIR overrides the destination; AD_PYTHON selects the Python interpreter." \
-        "--require-checksums skips any binary or archive without a published SHA-256." \
-        "Existing installations are retained. This script never deletes the AD directory." \
-        "Arch system installation includes a full system upgrade."
+# Directory this library lives in, so the Python helper beside it is found
+# whoever sources us and from whatever working directory.
+AD_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ASSETS_PY="${ASSETS_PY:-${AD_LIB_DIR}/assets.py}"
+
+info() { printf '[+] %s\n' "$*"; }
+warn() { printf '[!] %s\n' "$*" >&2; }
+die() { warn "$*"; exit 2; }
+
+# run CMD...: execute a state-changing command, or only print it under --dry-run.
+run() {
+    if (( DRY_RUN )); then
+        printf '[dry-run] %s\n' "$*"
+        return 0
+    fi
+    "$@"
 }
+
+# --- portability: GNU and BSD/macOS differ on these -------------------------
+# Print the SHA-256 of a file as 64 lowercase hex characters.
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+# Move a file or directory onto a destination path that is not a directory.
+# Replaces GNU `mv -fT`, which BSD/macOS mv does not support.
+atomic_move() {
+    local src="$1" dest="$2"
+    [[ ! -d "$dest" ]] || { warn "Refusing to move onto directory: $dest"; return 1; }
+    mv -f "$src" "$dest"
+}
+
+# Print the first file under a directory matching a case-insensitive -iname
+# pattern, or nothing. Avoids GNU find's -quit (absent on older BSD find).
+find_first() {
+    local dir="$1" pattern="$2" result
+    set +o pipefail
+    result="$(find "$dir" -type f -iname "$pattern" 2>/dev/null | head -n 1)"
+    set -o pipefail
+    [[ -n "$result" ]] && printf '%s' "$result"
+}
+
+# macOS has no `timeout`. Prefer coreutils' `gtimeout`; otherwise fall back to
+# running the command with no time limit rather than failing outright.
+if ! command -v timeout >/dev/null 2>&1; then
+    if command -v gtimeout >/dev/null 2>&1; then
+        timeout() { gtimeout "$@"; }
+    else
+        timeout() { shift; "$@"; }
+    fi
+fi
+
+usage() { ad_usage; }
 
 parse_args() {
     local arg
@@ -30,8 +96,9 @@ parse_args() {
             -y|--yes) ASSUME_YES=1 ;;
             --skip-system) SKIP_SYSTEM=1 ;;
             --require-checksums) REQUIRE_CHECKSUMS=1 ;;
+            --dry-run) DRY_RUN=1 ;;
             --phase=*) PHASE="${arg#*=}" ;;
-            -h|--help) usage; exit 0 ;;
+            -h|--help) ad_usage; exit 0 ;;
             *) printf 'Unknown argument: %s\n' "$arg" >&2; exit 2 ;;
         esac
     done
@@ -41,18 +108,7 @@ parse_args() {
     esac
 }
 
-info() { printf '[+] %s\n' "$*"; }
-warn() { printf '[!] %s\n' "$*" >&2; }
-
-detect_system() {
-    # shellcheck source=/dev/null
-    source /etc/os-release
-    case " ${ID:-} ${ID_LIKE:-} " in
-        *debian*|*ubuntu*) FAMILY=debian ;;
-        *arch*|*manjaro*) FAMILY=arch ;;
-        *fedora*|*rhel*|*centos*|*rocky*|*alma*) FAMILY=fedora ;;
-        *) warn "Unsupported distribution: ${ID:-unknown}"; return 1 ;;
-    esac
+detect_arch() {
     case "$(uname -m)" in
         x86_64|amd64) ARCH=amd64 ;;
         aarch64|arm64) ARCH=arm64 ;;
@@ -66,9 +122,17 @@ record() {
     info "$1: $2 ($3)"
 }
 
+# attempt NAME CMD...: run one install/verify task in a subshell, capturing its
+# log, recording OK or FAIL, and continuing either way. Under --dry-run it only
+# records that the task would run.
 attempt() {
     local name="$1" rc logfile
     shift
+    if (( DRY_RUN )); then
+        PLANNED=$((PLANNED + 1))
+        record PLAN "$name" "dry-run"
+        return 0
+    fi
     logfile="${LOG_DIR}/${name}.log"
     info "Starting $name"
     # Do not put the subshell in an if/|| list: that disables errexit in functions.
@@ -94,6 +158,7 @@ skip() {
 
 cleanup() {
     [[ -z "${WORK_DIR:-}" ]] || rm -rf -- "$WORK_DIR"
+    [[ -z "${DRY_ROOT:-}" ]] || rm -rf -- "$DRY_ROOT"
 }
 
 fetch() {
@@ -111,14 +176,13 @@ fetch() {
         rm -f -- "$stage"
         return 1
     fi
-    actual="$(sha256sum "$stage")"
-    actual="${actual%% *}"
+    actual="$(sha256 "$stage")"
     if [[ -n "$expected" && "$actual" != "${expected#sha256:}" ]]; then
         warn "Checksum mismatch: $url"
         rm -f -- "$stage"
         return 1
     fi
-    mv -fT -- "$stage" "$dest"
+    atomic_move "$stage" "$dest"
     printf '%s\t%s\t%s\t%s\n' "$actual" "${expected:-unverified}" "$url" "$dest" \
         >> "$MANIFEST"
 }
@@ -201,57 +265,24 @@ publish() {
     [[ -s "$src" && ! -L "$src" ]]
     mkdir -p -- "$(dirname -- "$dest")"
     stage="$(mktemp "$(dirname -- "$dest")/.ad-install.XXXXXX")"
-    install -m "$mode" -- "$src" "$stage"
-    mv -fT -- "$stage" "$dest"
+    install -m "$mode" "$src" "$stage"
+    atomic_move "$stage" "$dest"
 }
 
 extract_archive() {
-    "$PYTHON" "$SCRIPT_DIR/setup-ad-tools-assets.py" extract "$@"
+    "$PYTHON" "$ASSETS_PY" extract "$@"
 }
 
 require_pe() {
     [[ "$(LC_ALL=C head -c 2 -- "$1")" == MZ ]]
 }
 
-install_system() {
-    local -a packages optional
-    case "$FAMILY" in
-        arch)
-            packages=(git curl wget unzip jq xz ca-certificates base-devel python python-pip
-                python-pipx go ruby ruby-erb libldap smbclient hashcat john proxychains-ng
-                shellcheck)
-            sudo pacman -Syu --needed --noconfirm "${packages[@]}"
-            ;;
-        debian)
-            packages=(git curl wget unzip jq xz-utils ca-certificates build-essential
-                python3 python3-pip python3-venv python3-dev pipx golang-go ruby ruby-dev
-                libldap2-dev libsasl2-dev libssl-dev libffi-dev samba-common-bin smbclient)
-            sudo apt-get update
-            sudo apt-get install -y "${packages[@]}"
-            optional=(hashcat john proxychains4 shellcheck)
-            for package in "${optional[@]}"; do
-                attempt "system-${package}" sudo apt-get install -y "$package"
-            done
-            ;;
-        fedora)
-            packages=(git curl wget unzip jq xz ca-certificates gcc gcc-c++ make
-                python3 python3-pip python3-devel pipx golang ruby ruby-devel
-                openldap-devel cyrus-sasl-devel openssl-devel libffi-devel
-                samba-client samba-common-tools)
-            sudo dnf install -y "${packages[@]}"
-            optional=(hashcat john proxychains-ng ShellCheck)
-            for package in "${optional[@]}"; do
-                attempt "system-${package}" sudo dnf install -y "$package"
-            done
-            ;;
-    esac
-}
-
 verify_runtimes() {
     local cmd
-    for cmd in git curl jq gcc make pipx go ruby gem sha256sum timeout; do
+    for cmd in git curl jq gcc make pipx go ruby gem timeout; do
         command -v "$cmd" || return 1
     done
+    command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || return 1
     "$PYTHON" -m venv "${WORK_DIR}/venv-check" || return 1
     "${WORK_DIR}/venv-check/bin/python" -m pip --version
 }
@@ -274,6 +305,7 @@ pipx_tool() {
 install_python() {
     local name spec app
     while IFS='|' read -r name spec app; do
+        [[ -n "$name" ]] || continue
         attempt "$name" pipx_tool "$name" "$spec" "$app"
     done <<'TOOLS'
 netexec|git+https://github.com/Pennyw0rth/NetExec.git|nxc
@@ -287,6 +319,7 @@ ldapdomaindump|ldapdomaindump|ldapdomaindump
 pywerview|pywerview|pywerview
 ldeep|ldeep|ldeep
 donpapi|donpapi|donpapi
+bloodyAD|bloodyAD|bloodyAD
 aclpwn|aclpwn|aclpwn
 smbmap|smbmap|smbmap
 adexplorersnapshot|git+https://github.com/c3c/ADExplorerSnapshot.py.git|ADExplorerSnapshot.py
@@ -327,6 +360,24 @@ install_standalone() {
     timeout 30 "${LOCAL_BIN}/${name}" --help
 }
 
+# Go standalones. kerbrute publishes no arm build at all, so arm hosts use the
+# amd64 asset (native on Linux, Rosetta 2 on Apple Silicon); chisel and
+# ligolo-ng do publish arm64 for both linux and darwin.
+install_standalones() {
+    local karch="$ARCH"
+    if [[ "$ARCH" != amd64 ]]; then
+        warn "kerbrute has no ${AD_GOOS}/${ARCH} build; using amd64 (native on x86_64, Rosetta on Apple Silicon)."
+        karch=amd64
+    fi
+    attempt kerbrute install_standalone kerbrute ropnop/kerbrute v1.0.3 \
+        "^kerbrute_${AD_GOOS}_${karch}$" "kerbrute_${AD_GOOS}_${karch}"
+    attempt chisel install_standalone chisel jpillora/chisel v1.12.0 \
+        "^chisel_1\\.12\\.0_${AD_GOOS}_${ARCH}\\.gz$" "chisel_1.12.0_${AD_GOOS}_${ARCH}.gz"
+    attempt ligolo-proxy install_standalone ligolo-proxy nicocha30/ligolo-ng v0.9.2 \
+        "^ligolo-ng_proxy_0\\.9\\.2_${AD_GOOS}_${ARCH}\\.tar\\.gz$" \
+        "ligolo-ng_proxy_0.9.2_${AD_GOOS}_${ARCH}.tar.gz" proxy
+}
+
 clone_repo() {
     local repo="$1" dest="$2" commit
     if [[ -e "$dest" || -L "$dest" ]]; then
@@ -338,7 +389,7 @@ clone_repo() {
         timeout 900 git -c core.hooksPath=/dev/null clone --depth 1 \
             "https://github.com/${repo}.git" "${stage}/repo"
         mkdir -p -- "$(dirname -- "$dest")"
-        mv -T -- "${stage}/repo" "$dest"
+        mv -- "${stage}/repo" "$dest"
     fi
     commit="$(git -C "$dest" rev-parse HEAD)"
     printf '%s\tgit-commit\thttps://github.com/%s\t%s\n' "$commit" "$repo" "$dest" \
@@ -358,8 +409,7 @@ repo_tool() {
         timeout 900 "${dest}/.venv/bin/python" -m pip install -r "$dest/requirements.txt"
     fi
     timeout 45 "${dest}/.venv/bin/python" "$dest/$entry" --help
-    "$PYTHON" "$SCRIPT_DIR/setup-ad-tools-assets.py" launcher \
-        "$dest" "$entry" "${LOCAL_BIN}/${app}"
+    "$PYTHON" "$ASSETS_PY" launcher "$dest" "$entry" "${LOCAL_BIN}/${app}"
 }
 
 install_repos() {
@@ -380,7 +430,7 @@ install_repos() {
 collection() {
     local repo="$1" name="$2" dest="${BIN_DIR}/$2"
     clone_repo "$repo" "$dest"
-    find "$dest" -type f -iname '*.exe' -print -quit | grep .
+    find_first "$dest" '*.exe' | grep .
 }
 
 windows_release() {
@@ -390,11 +440,11 @@ windows_release() {
     case "$ASSET" in
         *.zip|*.tar.gz)
             extract_archive "$ASSET" "${WORK_DIR}/${name}-unpacked"
-            exe="$(find "${WORK_DIR}/${name}-unpacked" -type f -iname '*.exe' -print -quit)"
+            exe="$(find_first "${WORK_DIR}/${name}-unpacked" '*.exe')"
             [[ -n "$exe" ]]
             require_pe "$exe"
             mkdir -p -- "$dest"
-            cp -a -- "${WORK_DIR}/${name}-unpacked/." "$dest/"
+            cp -a "${WORK_DIR}/${name}-unpacked/." "$dest/"
             ;;
         *)
             require_pe "$ASSET"
@@ -417,7 +467,7 @@ raw_github() {
     if [[ "$dest" == *.exe ]]; then
         require_pe "$stage"
     else
-        "$PYTHON" "$SCRIPT_DIR/setup-ad-tools-assets.py" script "$stage"
+        "$PYTHON" "$ASSETS_PY" script "$stage"
     fi
     publish "$stage" "$dest"
 }
@@ -431,7 +481,7 @@ download_zip() {
     [[ -s "$stage/$required" ]]
     require_pe "$stage/$required"
     mkdir -p -- "$dest"
-    cp -a -- "$stage/." "$dest/"
+    cp -a "$stage/." "$dest/"
 }
 
 download_adfind() {
@@ -443,12 +493,12 @@ download_adfind() {
     extract_archive "${stage}.zip" "$stage" password.txt
     require_pe "${stage}/AdFind.exe"
     mkdir -p -- "$dest"
-    cp -a -- "$stage/." "$dest/"
+    cp -a "$stage/." "$dest/"
 }
 
 verify_sweetpotato() {
     local file
-    file="$(find "${BIN_DIR}/SharpCollection" -type f -iname SweetPotato.exe -print -quit)"
+    file="$(find_first "${BIN_DIR}/SharpCollection" SweetPotato.exe)"
     [[ -n "$file" ]]
     require_pe "$file"
     info "Compiled variants retained under ${BIN_DIR}/SharpCollection."
@@ -496,14 +546,19 @@ install_powershell() {
 
 setup_path() {
     local gem_bin rc line
+    if (( DRY_RUN )); then
+        info "[dry-run] would add ~/.local/bin and the Ruby user gem bin to PATH via"
+        info "[dry-run] ~/.config/ad-tools/path.sh, sourced from ~/.bashrc, ~/.zshrc, ~/.profile"
+        return 0
+    fi
     gem_bin="$(ruby -rrubygems -e 'print Gem.user_dir')/bin"
     export PATH="${LOCAL_BIN}:${gem_bin}:$PATH"
-    "$PYTHON" "$SCRIPT_DIR/setup-ad-tools-assets.py" path "$gem_bin"
+    "$PYTHON" "$ASSETS_PY" path "$gem_bin"
     # shellcheck disable=SC2016
     line='[ ! -f "$HOME/.config/ad-tools/path.sh" ] || . "$HOME/.config/ad-tools/path.sh"'
     for rc in "${HOME}/.bashrc" "${ZDOTDIR:-$HOME}/.zshrc" "${HOME}/.profile"; do
         if ! grep -Fqx "$line" "$rc" 2>/dev/null; then
-            [[ ! -f "$rc" ]] || cp -p -- "$rc" "${rc}.ad-tools.$(date +%s).bak"
+            [[ ! -f "$rc" ]] || cp -p "$rc" "${rc}.ad-tools.$(date +%s).bak"
             printf '\n%s\n' "$line" >> "$rc"
         fi
     done
@@ -512,36 +567,56 @@ setup_path() {
 verify_tools() {
     local app
     for app in nxc secretsdump.py bloodhound-python certipy coercer mitm6 ldapdomaindump \
-        pywerview ldeep donpapi aclpwn dnschef enum4linux-ng smbmap evil-winrm kerbrute \
-        chisel ligolo-proxy responder gMSADumper plumhound windapsearch \
-        targetedKerberoast pygpoabuse hashcat john proxychains4 smbclient rpcclient; do
+        pywerview ldeep donpapi bloodyAD aclpwn dnschef enum4linux-ng smbmap evil-winrm \
+        kerbrute chisel ligolo-proxy responder gMSADumper plumhound windapsearch \
+        targetedKerberoast pygpoabuse hashcat john proxychains4 smbclient rpcclient \
+        ldapsearch; do
         attempt "verify-${app}" command -v "$app"
     done
 }
 
 selected() { [[ "$PHASE" == all || "$PHASE" == "$1" ]]; }
 
-main() {
+# Produce a stable SHA-256 listing of the final staged artifacts without
+# relying on GNU-only `sort -z`.
+hash_tree() {
+    local f
+    find "$@" -type f ! -path '*/.git/*' -print0 2>/dev/null |
+        while IFS= read -r -d '' f; do
+            printf '%s  %s\n' "$(sha256 "$f")" "$f"
+        done | LC_ALL=C sort
+}
+
+ad_main() {
     parse_args "$@"
     if (( EUID == 0 )); then
         warn "Run as your normal user; privileged package operations use sudo."
         exit 2
     fi
-    detect_system
+    assert_platform
+    detect_arch
     printf 'System: %s (%s)\nDestination: %s\nPhase: %s\n' \
-        "$PRETTY_NAME" "$ARCH" "$AD_DIR" "$PHASE"
+        "${PRETTY_NAME:-$AD_PLATFORM}" "$ARCH" "$AD_DIR" "$PHASE"
+    (( ! DRY_RUN )) || info "Dry run: nothing will be installed, downloaded, or changed."
     printf '%s\n' \
         'Downloads include third-party compiled Windows tools, which are not executed.' \
         'Release digests are checked when published; hashes alone do not establish trust.'
     if selected system && (( ! SKIP_SYSTEM )); then
-        info "System packages will be installed; Arch also performs a full system upgrade."
+        info "${AD_SYSTEM_NOTE:-System packages will be installed with the native package manager.}"
     fi
-    if (( ! ASSUME_YES )); then
+    if (( ! ASSUME_YES && ! DRY_RUN )); then
         local answer
         read -r -p 'Proceed? [y/N] ' answer || exit 0
         [[ "$answer" =~ ^[Yy]$ ]] || exit 0
     fi
     umask 077
+    if (( DRY_RUN )); then
+        DRY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ad-tools-dry.XXXXXXXX")"
+        info "[dry-run] destination would be: $AD_DIR"
+        info "[dry-run] command directory would be: $LOCAL_BIN"
+        AD_DIR="${DRY_ROOT}/AD"
+        LOCAL_BIN="${DRY_ROOT}/.local/bin"
+    fi
     BIN_DIR="${AD_DIR}/bin"
     SCRIPTS_DIR="${AD_DIR}/scripts"
     TOOLS_DIR="${AD_DIR}/tools"
@@ -559,48 +634,52 @@ main() {
     export GIT_TERMINAL_PROMPT=0 PIP_DISABLE_PIP_VERSION_CHECK=1
     export PIP_DEFAULT_TIMEOUT=60 UV_HTTP_TIMEOUT=60
     if selected system && (( ! SKIP_SYSTEM )); then
-        sudo -v
-        # Keep package-manager output visible, especially dependency conflicts.
-        install_system 2>&1 | tee "${LOG_DIR}/system.log"
+        if (( DRY_RUN )); then
+            install_system
+        else
+            sudo -v
+            # Keep package-manager output visible, especially dependency conflicts.
+            install_system 2>&1 | tee "${LOG_DIR}/system.log"
+        fi
     fi
-    PYTHON="${AD_PYTHON:-$(command -v python3)}"
-    PYTHON="$("$PYTHON" -c 'import sys; print(sys._base_executable)')"
-    if ! verify_runtimes > "${LOG_DIR}/runtimes.log" 2>&1; then
-        warn "Missing prerequisites; see ${LOG_DIR}/runtimes.log"
-        exit 1
+    if (( DRY_RUN )); then
+        PYTHON="${AD_PYTHON:-python3}"
+        info "[dry-run] would verify runtime prerequisites, then install the selected phases."
+    else
+        PYTHON="${AD_PYTHON:-$(command -v python3)}"
+        PYTHON="$("$PYTHON" -c 'import sys; print(sys._base_executable)')"
+        if ! verify_runtimes > "${LOG_DIR}/runtimes.log" 2>&1; then
+            warn "Missing prerequisites; see ${LOG_DIR}/runtimes.log"
+            exit 1
+        fi
     fi
     selected python && install_python
     selected ruby && attempt evil-winrm install_ruby
-    if selected standalone; then
-        attempt kerbrute install_standalone kerbrute ropnop/kerbrute v1.0.3 \
-            "^kerbrute_linux_${ARCH}$" "kerbrute_linux_${ARCH}"
-        attempt chisel install_standalone chisel jpillora/chisel v1.12.0 \
-            "^chisel_1\\.12\\.0_linux_${ARCH}\\.gz$" "chisel_1.12.0_linux_${ARCH}.gz"
-        attempt ligolo-proxy install_standalone ligolo-proxy nicocha30/ligolo-ng v0.9.2 \
-            "^ligolo-ng_proxy_0\\.9\\.2_linux_${ARCH}\\.tar\\.gz$" \
-            "ligolo-ng_proxy_0.9.2_linux_${ARCH}.tar.gz" proxy
-    fi
+    selected standalone && install_standalones
     selected repos && install_repos
     selected windows && install_windows
     selected powershell && install_powershell
     setup_path
     selected verify && verify_tools
-    pipx list --json > "${LOG_DIR}/pipx-final.json"
-    find "$BIN_DIR" "$SCRIPTS_DIR" -type f ! -path '*/.git/*' -print0 |
-        sort -z | xargs -0 -r sha256sum > "${LOG_DIR}/artifacts.sha256"
-    read -r SUCCEEDED FAILED SKIPPED < <(
+    if (( ! DRY_RUN )); then
+        pipx list --json > "${LOG_DIR}/pipx-final.json" 2>/dev/null || true
+        hash_tree "$BIN_DIR" "$SCRIPTS_DIR" > "${LOG_DIR}/artifacts.sha256"
+    fi
+    read -r SUCCEEDED FAILED SKIPPED PLANNED < <(
         awk -F '\t' '
-            $1 == "OK" {ok++} $1 == "FAIL" {fail++} $1 == "SKIP" {skip++}
-            END {print ok+0, fail+0, skip+0}
+            $1 == "OK" {ok++} $1 == "FAIL" {fail++}
+            $1 == "SKIP" {skip++} $1 == "PLAN" {plan++}
+            END {print ok+0, fail+0, skip+0, plan+0}
         ' "$RESULTS"
     )
+    if (( DRY_RUN )); then
+        printf '\nDry run: %s task(s) planned, %s skipped. Nothing was changed.\nPlan log: %s\n' \
+            "$PLANNED" "$SKIPPED" "$LOG_DIR"
+        return 0
+    fi
     printf '\nResults: %s OK, %s failed, %s skipped\nLogs: %s\n' \
         "$SUCCEEDED" "$FAILED" "$SKIPPED" "$LOG_DIR"
     # shellcheck disable=SC2016
     printf 'Open a new terminal or run: . "$HOME/.config/ad-tools/path.sh"\n'
     (( FAILED == 0 ))
 }
-
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    main "$@"
-fi

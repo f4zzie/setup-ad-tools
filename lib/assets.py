@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safe archive extraction and shell launchers for setup-ad-tools.sh."""
+"""Safe archive extraction and shell launchers for the setup-ad-tools installers."""
 
 import os
 from pathlib import Path, PurePosixPath
@@ -89,14 +89,14 @@ def launcher(directory, entry, destination):
     target = Path(destination)
     text = (
         "#!/usr/bin/env bash\n"
-        "# Managed by setup-ad-tools.sh\n"
+        "# Managed by setup-ad-tools\n"
         "set -euo pipefail\n"
         f"cd -- {shlex.quote(str(root))}\n"
         f"exec {shlex.quote(str(root / '.venv/bin/python'))} "
         f"{shlex.quote(str(root / entry))} \"$@\"\n"
     )
     if target.exists() or target.is_symlink():
-        if target.is_symlink() or "Managed by setup-ad-tools.sh" not in target.read_text():
+        if target.is_symlink() or "Managed by setup-ad-tools" not in target.read_text():
             raise FileExistsError(f"Refusing to overwrite existing command: {target}")
     atomic_text(target, text, 0o755)
 
@@ -104,7 +104,7 @@ def launcher(directory, entry, destination):
 def shell_path(gem_bin):
     atomic_text(
         Path.home() / ".config/ad-tools/path.sh",
-        "# Managed by setup-ad-tools.sh\n"
+        "# Managed by setup-ad-tools\n"
         'case ":$PATH:" in\n'
         '    *":$HOME/.local/bin:"*) ;;\n'
         '    *) export PATH="$HOME/.local/bin:$PATH" ;;\n'
